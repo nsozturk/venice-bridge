@@ -1,11 +1,11 @@
 # Tool routing — Claude Code / OpenCode / Codex → Venice
 
 How a client's tools reach the Venice web model and how the model's tool calls are mapped back.
-Source of truth is the code (`venice_bridge.py`, `venice_adapters.py`); this page describes v0.4.0.
+Source of truth is the code (`venice_bridge.py`, `venice_adapters.py`); this page describes v0.5.0.
 
 ## TL;DR
 
-No client tool is dropped. The adapter forwards **every** well-formed tool 1:1; the bridge describes **all** of them to the model. Venice never receives a `tools` array — the bridge
+No client tool is dropped. The adapter forwards **every** well-formed tool 1:1; the bridge describes **all** of them to the model. Enabling Thick-Turn mode (`:thick`, `:batch`, `:eco`, or `VENICE_BRIDGE_THICK_TURN=1|auto`) appends batching guidance to the system instructions (or user message past `140K` chars) while preserving all client tool names and argument schemas unchanged. Venice never receives a `tools` array — the bridge
 puts a `[TOOLS]` block in the system prompt (`openai_to_venice_chat` → `_build_tool_instructions`,
 `venice_bridge.py`) and the model replies with `{"tool_calls":[…]}`, which the bridge parses and
 routes. The two places behaviour varies are: **how much schema detail** each tool gets (an 78 KB budget),

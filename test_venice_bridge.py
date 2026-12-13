@@ -1896,6 +1896,256 @@ def img2_upscale_bgremove_checks():
     print("img2 upscale + background-remove + multipart seam ok")
 
 
+def named_pool_and_prefix_checks():
+    import http.server
+    import io
+    import threading
+    import urllib.error
+    import urllib.request
+
+    old_pool_file = vb.POOL_FILE
+    pfile = os.path.join(STATE_DIR, "named_pool.txt")
+    ps_file = vb._pool_state_path()
+    if os.path.exists(ps_file):
+        os.unlink(ps_file)
+    try:
+        secret_prem = "FAKE_PREM_COOKIE_111"
+        secret_pro = "FAKE_PRO_COOKIE_222"
+        with open(pfile, "w", encoding="utf-8") as f:
+            f.write(f"# named accounts\npremium={secret_prem}\npro=__client={secret_pro}; Path=/\n")
+        os.chmod(pfile, 0o600)
+        vb.POOL_FILE = pfile
+        vb.POOL.reload()
+        assert vb.POOL.is_enabled() is True
+        assert [c.label for c in vb.POOL.clients()] == ["premium", "pro"]
+
+        # 1. resolve_model + openai_to_venice_chat prefix stripping + :think
+        cli, clean = vb.POOL.resolve_model("pro/deepseek-v4-1-flash-uncensored:think")
+        assert cli is not None and cli.label == "pro" and clean == "deepseek-v4-1-flash-uncensored:think", (cli, clean)
+        cli2, clean2 = vb.POOL.resolve_model("venice-bridge/PRO/deepseek-v4-1-flash")
+        assert cli2 is cli and clean2 == "deepseek-v4-1-flash"
+        cli_none, clean_none = vb.POOL.resolve_model("ollama/qwen3:8b")
+        assert cli_none is None and clean_none == "ollama/qwen3:8b"
+
+        payload, has_t = vb.openai_to_venice_chat({
+            "model": "pro/deepseek-v4-1-flash-uncensored:think",
+            "messages": [{"role": "user", "content": "hi"}],
+        })
+        assert has_t is False and payload["modelId"] == "deepseek-v4-1-flash-uncensored" and payload.get("_think") is True
+
+        # 2. Pinned _open_upstream routes to pro even when premium is active, and does NOT fail over on 429
+        c_prem = vb.POOL.get_client("premium")
+        c_pro = vb.POOL.get_client("pro")
+        assert vb.POOL.active_client() is c_prem
+
+        class _FakeProc:
+            def __init__(self, raw_bytes):
+                self.stdout = io.BytesIO(raw_bytes)
+                self.stderr = io.BytesIO(b"")
+                self.returncode = 0
+            def kill(self): pass
+            def wait(self, timeout=None): return 0
+
+        def _fake_handle(raw_bytes):
+            d = tempfile.mkdtemp(prefix="vtest-named-")
+            return (_FakeProc(raw_bytes), d, os.path.join(d, "h"), os.path.join(d, "b"))
+
+        prem_calls, pro_calls = [], []
+        c_prem.open_chat_stream = lambda payload, force_refresh=False, max_time=None: (
+            prem_calls.append(payload["modelId"]),
+            _fake_handle(b'HTTP/1.1 200 OK\r\n\r\n{"kind":"content","content":"from prem"}\n'),
+        )[1]
+        pro_exhausted = [False]
+        c_pro.chat_quota = lambda: {"remaining": 0, "reset_at": time.time() + 120} if pro_exhausted[0] else {"remaining": 99, "reset_at": time.time() + 300}
+        c_prem.chat_quota = lambda: {"remaining": 50, "reset_at": time.time() + 300}
+        c_pro.open_chat_stream = lambda payload, force_refresh=False, max_time=None: (
+            pro_calls.append(payload["modelId"]),
+            _fake_handle(b"HTTP/1.1 429 Too Many Requests\r\n\r\n{}" if pro_exhausted[0]
+                         else b'HTTP/1.1 200 OK\r\n\r\n{"kind":"content","content":"from pro"}\n'),
+        )[1]
+
+        h, fail = vb._open_upstream({"modelId": "deepseek-v4-1-flash-uncensored", "messages": []}, client=c_pro)
+        assert fail is None and h is not None and len(pro_calls) == 1 and len(prem_calls) == 0
+        vb._cleanup(h)
+
+        pro_exhausted[0] = True
+        h2, fail2 = vb._open_upstream({"modelId": "deepseek-v4-1-flash-uncensored", "messages": []}, client=c_pro)
+        assert h2 is None and fail2 is not None and fail2[0] == 403 and fail2[1]["error"]["code"] == 429
+        assert "pro" in fail2[1]["error"]["message"] and len(prem_calls) == 0  # never leaked to premium
+        c_pro.quota_until = 0.0
+
+        # 3. Pool rotated-client persistence (0600, invalidated when cookie_override changes)
+        assert c_prem._load_clerk_client() == secret_prem
+        c_prem._update_rotated_client({"set-cookie": "__client=ROTATED_PREM_999; Path=/; HttpOnly"})
+        assert os.path.exists(ps_file) and (os.stat(ps_file).st_mode & 0o777) == 0o600
+        vb.POOL.reload()
+        c_prem2 = vb.POOL.get_client("premium")
+        assert c_prem2._load_clerk_client() == "ROTATED_PREM_999"
+        # Fallback drops entry
+        assert c_prem2._fall_back_to_session_bridge() is True
+        assert c_prem2._load_clerk_client() == secret_prem
+        # Changing source cookie invalidates prior rotated state
+        c_prem2._update_rotated_client({"set-cookie": "__client=ROTATED_PREM_888; Path=/"})
+        with open(pfile, "w", encoding="utf-8") as f:
+            f.write(f"premium={secret_prem}_NEW\npro={secret_pro}\n")
+        os.chmod(pfile, 0o600)
+        vb.POOL.reload()
+        assert vb.POOL.get_client("premium")._load_clerk_client() == f"{secret_prem}_NEW"
+
+        # 4. /health and /v1/models over HTTP
+        c_prem3 = vb.POOL.get_client("premium")
+        c_pro3 = vb.POOL.get_client("pro")
+        c_prem3.get_jwt = lambda force=False: "fake-jwt-1"
+        c_pro3.get_jwt = lambda force=False: "fake-jwt-2"
+        c_prem3.chat_quota = lambda: {"remaining": 111, "resets_in_min": 10}
+        c_pro3.chat_quota = lambda: {"remaining": 222, "resets_in_min": 20}
+        c_prem3.list_models = lambda model_type="text": [{"id": "deepseek-v4-1-flash-uncensored", "object": "model", "created": 1, "owned_by": "venice-web", "type": "text"}]
+        c_pro3.list_models = lambda model_type="text": [{"id": "deepseek-v4-1-flash-uncensored", "object": "model", "created": 1, "owned_by": "venice-web", "type": "text"}]
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), vb.OpenAIBridgeHandler)
+        port = srv.server_address[1]
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            with opener.open(f"http://127.0.0.1:{port}/health", timeout=5) as r:
+                h_json = json.loads(r.read().decode())
+            assert h_json["ok"] is True and h_json["accounts"]["premium"]["chat_quota"]["remaining"] == 111
+            assert h_json["accounts"]["pro"]["chat_quota"]["remaining"] == 222
+            with opener.open(f"http://127.0.0.1:{port}/v1/models", timeout=5) as r:
+                m_json = json.loads(r.read().decode())
+            ids = [m["id"] for m in m_json["data"]]
+            assert "premium/deepseek-v4-1-flash-uncensored" in ids
+            assert "pro/deepseek-v4-1-flash-uncensored" in ids
+            assert "deepseek-v4-1-flash-uncensored" in ids
+        finally:
+            srv.shutdown()
+            srv.server_close()
+    finally:
+        vb.POOL_FILE = old_pool_file
+        vb.POOL.reload()
+        if os.path.exists(ps_file):
+            os.unlink(ps_file)
+    print("named pool + prefix routing + state persistence ok")
+
+
+def thick_turn_mode_checks() -> None:
+    # 1. _parse_web_tags parses :thick, :batch, :eco and combinable tags
+    assert vb._parse_web_tags("deepseek-v4-1-flash-uncensored:thick") == (
+        "deepseek-v4-1-flash-uncensored", False, False, False, True
+    )
+    assert vb._parse_web_tags("deepseek-v4-1-flash-uncensored:batch") == (
+        "deepseek-v4-1-flash-uncensored", False, False, False, True
+    )
+    assert vb._parse_web_tags("deepseek-v4-1-flash-uncensored:eco") == (
+        "deepseek-v4-1-flash-uncensored", False, False, False, True
+    )
+    assert vb._parse_web_tags("deepseek-v4-1-flash-uncensored:web:think:thick") == (
+        "deepseek-v4-1-flash-uncensored", True, False, True, True
+    )
+    assert vb._parse_web_tags("deepseek-v4-1-flash-uncensored") == (
+        "deepseek-v4-1-flash-uncensored", False, False, False, False
+    )
+
+    tools = [{
+        "type": "function",
+        "function": {"name": "bash", "description": "run", "parameters": {"type": "object", "properties": {"command": {"type": "string"}}}},
+    }]
+
+    # 2. :thick with tools -> THICK_TURN_TOOLS_DIRECTIVE + stripped modelId
+    p_tools, has_t = vb.openai_to_venice_chat({
+        "model": "deepseek-v4-1-flash-uncensored:thick",
+        "messages": [{"role": "user", "content": "scan"}],
+        "tools": tools,
+    })
+    assert has_t is True
+    assert p_tools["modelId"] == "deepseek-v4-1-flash-uncensored"
+    assert vb.THICK_TURN_MARKER in p_tools["systemPrompt"]["instructions"]
+    assert vb.SINGLE_TURN_MARKER not in p_tools["systemPrompt"]["instructions"]
+
+    # 3. :thick without tools -> THICK_TURN_PLAIN_DIRECTIVE
+    p_plain, has_t2 = vb.openai_to_venice_chat({
+        "model": "deepseek-v4-1-flash-uncensored:thick",
+        "messages": [{"role": "user", "content": "analyze"}],
+    })
+    assert has_t2 is False
+    assert p_plain["modelId"] == "deepseek-v4-1-flash-uncensored"
+    assert vb.SINGLE_TURN_MARKER in p_plain["systemPrompt"]["instructions"]
+    assert vb.THICK_TURN_MARKER not in p_plain["systemPrompt"]["instructions"]
+
+    # 4. Double-injection guard (upstream system overlay already present)
+    p_dup, _ = vb.openai_to_venice_chat({
+        "model": "deepseek-v4-1-flash-uncensored:thick",
+        "messages": [
+            {"role": "system", "content": f"Base.\n{vb.THICK_TURN_MARKER} — CUSTOM]\n1. Already here."},
+            {"role": "user", "content": "go"},
+        ],
+        "tools": tools,
+    })
+    assert p_dup["systemPrompt"]["instructions"].count(vb.THICK_TURN_MARKER) == 1
+
+    # 5. VENICE_BRIDGE_THICK_TURN=1 & VENICE_BRIDGE_THICK_TURN=auto & soft-nudge
+    old_thick = os.environ.get("VENICE_BRIDGE_THICK_TURN")
+    old_nudge = os.environ.get("VENICE_THICK_NUDGE_TURNS")
+    try:
+        os.environ["VENICE_BRIDGE_THICK_TURN"] = "1"
+        assert vb._parse_web_tags("deepseek-v4-1-flash-uncensored")[4] is True
+
+        os.environ["VENICE_BRIDGE_THICK_TURN"] = "auto"
+        p_auto_plain, _ = vb.openai_to_venice_chat({
+            "model": "deepseek-v4-1-flash-uncensored",
+            "messages": [{"role": "user", "content": "hi"}],
+        })
+        assert vb.SINGLE_TURN_MARKER not in p_auto_plain["systemPrompt"]["instructions"]
+        p_auto_tools, _ = vb.openai_to_venice_chat({
+            "model": "deepseek-v4-1-flash-uncensored",
+            "messages": [{"role": "user", "content": "hi"}],
+            "tools": tools,
+        })
+        assert vb.THICK_TURN_MARKER in p_auto_tools["systemPrompt"]["instructions"]
+
+        os.environ["VENICE_BRIDGE_THICK_TURN"] = "0"
+        os.environ["VENICE_THICK_NUDGE_TURNS"] = "3"
+        msgs_3 = [
+            {"role": "user", "content": "u1"}, {"role": "assistant", "content": "a1"},
+            {"role": "user", "content": "u2"}, {"role": "assistant", "content": "a2"},
+            {"role": "user", "content": "u3"}, {"role": "assistant", "content": "a3"},
+            {"role": "user", "content": "u4"},
+        ]
+        p_nudge, _ = vb.openai_to_venice_chat({
+            "model": "deepseek-v4-1-flash-uncensored:thick",
+            "messages": msgs_3,
+            "tools": tools,
+        })
+        assert any("[EFFICIENCY NOTE: 3 assistant turns used" in m["content"][0]["text"] for m in p_nudge["messages"] if m["role"] == "user")
+
+        os.environ["VENICE_THICK_NUDGE_TURNS"] = "0"
+        p_no_nudge, _ = vb.openai_to_venice_chat({
+            "model": "deepseek-v4-1-flash-uncensored:thick",
+            "messages": msgs_3,
+            "tools": tools,
+        })
+        assert not any("[EFFICIENCY NOTE:" in m["content"][0]["text"] for m in p_no_nudge["messages"] if m["role"] == "user")
+    finally:
+        if old_thick is None:
+            os.environ.pop("VENICE_BRIDGE_THICK_TURN", None)
+        else:
+            os.environ["VENICE_BRIDGE_THICK_TURN"] = old_thick
+        if old_nudge is None:
+            os.environ.pop("VENICE_THICK_NUDGE_TURNS", None)
+        else:
+            os.environ["VENICE_THICK_NUDGE_TURNS"] = old_nudge
+    print("thick-turn mode (:thick / auto / double-inject / soft-nudge) ok")
+
+
+import unittest
+
+
+class TestThickTurnMode(unittest.TestCase):
+    def test_thick_turn_mode(self):
+        thick_turn_mode_checks()
+
+
 if __name__ == "__main__":
     cookie_file_checks()
     try:
@@ -1910,8 +2160,10 @@ if __name__ == "__main__":
         m2_tool_choice_and_structured_checks()
         m3_stop_sequences_checks()
         m4_cookie_pool_checks()
+        named_pool_and_prefix_checks()
         m5_multimodal_attachments_checks()
         m6_audio_and_image_gen_checks()
         img2_upscale_bgremove_checks()
+        thick_turn_mode_checks()
     finally:
         shutil.rmtree(STATE_DIR, ignore_errors=True)

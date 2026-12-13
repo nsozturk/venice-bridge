@@ -32,7 +32,7 @@
   "description": "venice-bridge is a free, open-source local bridge for macOS that lets OpenCode, Claude Code, Codex CLI and other OpenAI- or Anthropic-compatible coding agents use a venice.ai web subscription, with working tool calls.",
   "operatingSystem": "macOS",
   "applicationCategory": "DeveloperApplication",
-  "softwareVersion": "0.4.0",
+  "softwareVersion": "0.5.0",
   "license": "https://opensource.org/licenses/MIT",
   "codeRepository": "https://github.com/nsozturk/venice-bridge",
   "downloadUrl": "https://github.com/nsozturk/venice-bridge",
@@ -276,7 +276,7 @@ footer { margin-top: 60px; padding-top: 20px; border-top: 1px solid var(--border
 <body>
 
 <header class="navbar">
-  <a href="#overview" class="brand">venice-bridge <span class="badge">v0.4.0</span></a>
+  <a href="#overview" class="brand">venice-bridge <span class="badge">v0.5.0</span></a>
   <div class="nav-actions">
     <a href="#quick-start" class="nav-link">Quick start</a>
     <a href="#how-it-works" class="nav-link">How it works</a>
@@ -396,6 +396,10 @@ footer { margin-top: 60px; padding-top: 20px; border-top: 1px solid var(--border
     <section id="whats-new">
       <h2>What's new</h2>
       <p>Full history: <a href="https://github.com/nsozturk/venice-bridge/blob/main/CHANGELOG.md">CHANGELOG.md</a> · <a href="https://github.com/nsozturk/venice-bridge/releases">Releases</a> · <a href="https://pypi.org/project/venice-bridge/">PyPI</a></p>
+      <h3>v0.5.0 <small>2026-12-13</small></h3>
+      <ul>
+        <li><strong>Thick-Turn quota efficiency mode (<code>:thick</code> / <code>:batch</code> / <code>:eco</code>):</strong> composable model suffix and <code>VENICE_BRIDGE_THICK_TURN=1|auto</code> env toggle that nudges agentic sessions (OpenCode, Claude Code, Codex) to batch parallel reads and bash probes, or instructs plain no-tools chats to return complete single-turn answers. Includes a double-injection guard, <code>140K</code>-char <code>systemPrompt</code> overflow fallback, and opt-in <code>VENICE_THICK_NUDGE_TURNS</code> soft-nudge.</li>
+      </ul>
       <h3>v0.4.0 <small>2026-11-28</small></h3>
       <ul>
         <li><strong>Image tools:</strong> generation, edit / combine with mask, upscale (1&ndash;4&times;), background removal and style presets, all on the Venice web plan's 0-credit models (<code>VENICE_ALLOW_CREDIT_IMAGES=1</code> opts in to credit models).</li>
@@ -871,6 +875,8 @@ claude-venice -m venice-auto               # works through the adapter, because 
           <tr><td><code>VENICE_WEB</code></td><td>off</td><td><code>1</code> turns on Venice web search and URL scraping for every request. See <a href="#web-search">Web search</a>.</td></tr>
           <tr><td><code>VENICE_X_SEARCH</code></td><td>off</td><td><code>1</code> turns on Venice X search for every request.</td></tr>
           <tr><td><code>VENICE_REASONING</code></td><td>off</td><td><code>1</code> turns on reasoning for every request that declares no tools. See <a href="#reasoning">Reasoning</a>.</td></tr>
+          <tr><td><code>VENICE_BRIDGE_THICK_TURN</code></td><td>off</td><td><code>1</code> enables Thick-Turn quota efficiency mode; <code>auto</code> enables only when <code>tools</code> are declared (or use suffix <code>:thick</code> / <code>:batch</code> / <code>:eco</code>).</td></tr>
+          <tr><td><code>VENICE_THICK_NUDGE_TURNS</code></td><td><code>0</code></td><td>Optional assistant-turn count in Thick-Turn mode after which a soft batching reminder is appended.</td></tr>
           <tr><td><code>VENICE_EXCLUDE_MODELS</code></td><td>unset</td><td>Comma-separated glob patterns hidden from <code>GET /v1/models</code> (on top of credit models and <code>e2ee-*</code>), for example <code>qwen3-vl-*,venice-uncensored-*</code>.</td></tr>
           <tr><td><code>VENICE_ALLOW_CREDIT_IMAGES</code></td><td>unset</td><td><code>1</code> allows image / edit models and options that spend Venice credits. Off by default: only 0-credit models are used.</td></tr>
           <tr><td><code>VENICE_AUTO_MODELS</code></td><td><code>deepseek-v4-1-flash-uncensored,ollama/qwen3:8b</code></td><td>Candidates for <code>venice-auto</code>: the first Venice id normally, the first local <code>&lt;backend&gt;/&lt;model&gt;</code> while the quota is used up. See <a href="#venice-auto">venice-auto</a>.</td></tr>
@@ -1131,7 +1137,7 @@ claude-venice --quota                   <span class="c"># Venice web quota  rema
     <div class="no-results" id="noResults">No section matches your search.</div>
 
     <footer>
-      <p>venice-bridge v0.4.0 · MIT · <a href="https://github.com/nsozturk/venice-bridge">github.com/nsozturk/venice-bridge</a> · Unofficial, not affiliated with Venice.ai.</p>
+      <p>venice-bridge v0.5.0 · MIT · <a href="https://github.com/nsozturk/venice-bridge">github.com/nsozturk/venice-bridge</a> · Unofficial, not affiliated with Venice.ai.</p>
     </footer>
   </main>
 </div>

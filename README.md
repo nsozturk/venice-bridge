@@ -336,6 +336,14 @@ OpenCode, Claude Code and Codex always send tools, so `:think` has no effect in 
 chat and scripts. The same holds for `reasoning_effort`: with tools in the request it is ignored and nothing
 about reasoning is sent to Venice. The adapter does not forward a reasoning effort.
 
+## Thick-Turn efficiency mode (opt-in)
+
+Because Venice web plans meter **daily requests rather than tokens**, spending separate turns on single `ls`/`cat`/`grep` commands burns quota quickly. Opt-in **Thick-Turn mode** nudges the model to batch independent tool calls and consolidate multi-step responses:
+
+- **Per request (model suffix):** append `:thick` (aliases `:batch`, `:eco`) to any model id — combinable with other suffixes (e.g. `deepseek-v4-1-flash-uncensored:thick` or `deepseek-v4-1-flash-uncensored:web:think:thick`). For OpenCode, add `deepseek-v4-1-flash-uncensored:thick` (and optionally `premium/...:thick` / `pro/...:thick`) under `provider.venice-bridge.models` in `~/.config/opencode/opencode.json`.
+- **Process-wide (`VENICE_BRIDGE_THICK_TURN`):** `1` enables it for all requests; `auto` enables it only when client `tools` are declared (agentic sessions).
+- **Behavior & safety:** injects tool-batching rules when `tools` are present or single-turn completeness rules when no `tools` are declared; skips duplicate injection if upstream system instructions already carry thick-turn directives; falls back to a user turn near the `140K`-char `systemPrompt` limit; and optionally adds a soft turn-budget note via `VENICE_THICK_NUDGE_TURNS` (no hard-kill).
+
 ## Response cache
 
 A byte-identical repeat request (same model, messages, tools and parameters; `stream` aside) is answered from an
@@ -535,6 +543,8 @@ Environment variables are read when a process starts. Set them before you start 
 | `VENICE_WEB` | off | `1` turns on Venice web search and URL scraping for every request. |
 | `VENICE_X_SEARCH` | off | `1` turns on Venice X search for every request. |
 | `VENICE_REASONING` | off | `1` turns on reasoning for every request that declares no tools. See [Reasoning](#reasoning-opt-in). |
+| `VENICE_BRIDGE_THICK_TURN` | off | `1` enables Thick-Turn mode for every request; `auto` enables it only when `tools` are declared. Can also be toggled per call with `:thick` (`:batch`, `:eco`). |
+| `VENICE_THICK_NUDGE_TURNS` | `0` (off) | Optional assistant-turn threshold in Thick-Turn mode after which a soft efficiency reminder is appended (no hard-kill). |
 | `VENICE_EXCLUDE_MODELS` | empty | Comma-separated glob patterns hidden from `GET /v1/models` (on top of credit models and `e2ee-*`), for example `qwen3-vl-*,venice-uncensored-*`. |
 | `VENICE_AUTO_MODELS` | `deepseek-v4-1-flash-uncensored,ollama/qwen3:8b` | Candidates for `venice-auto`: the first Venice id normally, the first local `<backend>/<model>` while the quota is used up. See [venice-auto](#model-list-and-venice-auto). |
 | `VENICE_BRIDGE_CACHE` | on | `0` disables the response cache. |

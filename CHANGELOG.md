@@ -3,6 +3,12 @@
 All notable changes to venice-bridge. Versions follow [Semantic Versioning](https://semver.org/).
 Releases: <https://github.com/nsozturk/venice-bridge/releases> · PyPI: <https://pypi.org/project/venice-bridge/>
 
+## 0.5.0 — 2026-12-13
+
+### Added
+- **Thick-Turn request-quota efficiency mode (`:thick`, `:batch`, `:eco`)** — composable model-id suffixes (e.g. `deepseek-v4-1-flash-uncensored:thick`, `:web:think:thick`) and `VENICE_BRIDGE_THICK_TURN=1|auto` env flag (`auto` enables only when client `tools` are present) for reducing daily request-quota burn in OpenCode, Claude Code, Codex CLI, and plain chat.
+- **Tool-aware directive selection & safety guards** — automatically injects `THICK_TURN_TOOLS_DIRECTIVE` (parallel file reads, one-shot bash recon, no micro-loops) when tools are declared or `THICK_TURN_PLAIN_DIRECTIVE` (complete single-turn output) when no tools are declared; includes a double-injection guard when upstream system prompts already carry thick-turn instructions, a `140K`-char `systemPrompt` overflow fallback to avoid HTTP 413, and opt-in `VENICE_THICK_NUDGE_TURNS` soft-nudge (no hard-kill).
+
 ## 0.4.0 — 2026-11-28
 
 ### Added

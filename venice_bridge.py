@@ -27,6 +27,7 @@ import email.parser
 import email.utils
 import http.client
 import fnmatch
+import hashlib
 import itertools
 import json
 import math
@@ -141,27 +142,48 @@ PROACTIVE_REFRESH_S = int(os.environ.get("VENICE_BRIDGE_PROACTIVE_REFRESH_S", "3
 def _uses_chat_route(model: Any) -> bool:
     return ROUTE == "chat" or (ROUTE == "auto" and model not in AGENT_ONLY_MODELS)
 CHAT_SYSTEM_PROMPT = "Follow the session instructions given at the start of the first user message."
+THICK_TURN_MARKER = "[VENICE-THICK-TURN PROTOCOL"
+SINGLE_TURN_MARKER = "[VENICE SINGLE-TURN MAX-EFFICIENCY"
+THICK_TURN_TOOLS_DIRECTIVE = (
+    "[VENICE-THICK-TURN PROTOCOL — REQUEST QUOTA EFFICIENCY]\n"
+    "1. ONE-SHOT RECON: Never spend separate turns on single ls/find/cat/grep calls. "
+    "Run ONE bash script or 3-8 parallel read/grep tool calls in a single turn.\n"
+    "2. BATCHED WORK: Combine multiple independent edits, checks, or probes into "
+    "parallel tool calls or ONE batch script per turn.\n"
+    "3. NO MICRO-LOOPS: Never repeat the same failing command without changing strategy; "
+    "after 3 failed strategies, summarize and stop.\n"
+    "4. COMPLETE OUTPUT: Return consolidated, structured results in as few turns as possible."
+)
+THICK_TURN_PLAIN_DIRECTIVE = (
+    "[VENICE SINGLE-TURN MAX-EFFICIENCY INSTRUCTION]\n"
+    "- Deliver the complete, final, structured answer in ONE response. "
+    "Do not split across turns or ask unnecessary follow-ups.\n"
+    "- If required evidence is missing from the provided context, mark it explicitly as "
+    "INSUFFICIENT_EVIDENCE instead of spending extra turns."
+)
 
 
-def _parse_web_tags(model: str) -> Tuple[str, bool, bool, bool]:
+def _parse_web_tags(model: str) -> Tuple[str, bool, bool, bool, bool]:
     """Opt-in per-call toggles for the plain chat route (all off by default), via env or a model-id
     suffix stripped before the id reaches Venice. `VENICE_WEB=1` / `VENICE_X_SEARCH=1` /
-    `VENICE_REASONING=1` turn one on process-wide; suffixes do it for one call:
-    `<model>:web` (web search + URL scraping), `:xsearch` (X/Twitter), `:think` (reasoning / chain of
-    thought), combinable (`<model>:web:think`). Returns (clean_model, web_enabled, x_search, think).
-    Web/reasoning can compete with or break a client's own tool loop, so they are never on unless asked;
-    the caller still suppresses `/think` when the request carries tools."""
+    `VENICE_REASONING=1` / `VENICE_BRIDGE_THICK_TURN=1|auto` turn one on process-wide; suffixes do
+    it for one call: `<model>:web` (web search + URL scraping), `:xsearch` (X/Twitter), `:think`
+    (reasoning / chain of thought), `:thick` / `:batch` / `:eco` (request-quota thick-turn mode),
+    combinable (`<model>:web:think:thick`). Returns (clean_model, web_enabled, x_search, think, thick)."""
     web = os.environ.get("VENICE_WEB") == "1"
     xsearch = os.environ.get("VENICE_X_SEARCH") == "1"
     think = os.environ.get("VENICE_REASONING") == "1"
+    thick_env = os.environ.get("VENICE_BRIDGE_THICK_TURN", "").strip().lower()
+    thick = thick_env in ("1", "true", "on", "yes")
     parts = model.split(":")
     extra = {p.lower() for p in parts[1:]}
-    if extra and extra <= {"web", "scrape", "xsearch", "xweb", "x", "think", "reason", "reasoning"}:
+    if extra and extra <= {"web", "scrape", "xsearch", "xweb", "x", "think", "reason", "reasoning", "thick", "batch", "eco"}:
         web = web or bool({"web", "scrape"} & extra)
         xsearch = xsearch or bool({"xsearch", "xweb", "x"} & extra)
         think = think or bool({"think", "reason", "reasoning"} & extra)
+        thick = thick or bool({"thick", "batch", "eco"} & extra)
         model = parts[0]
-    return model, web, xsearch, think
+    return model, web, xsearch, think, thick
 
 
 def _to_chat_payload(payload: Dict[str, Any]) -> Dict[str, Any]:
@@ -286,6 +308,71 @@ def _drop_saved_client_file() -> None:
         pass
 
 
+_POOL_STATE_LOCK = threading.Lock()
+
+
+def _pool_state_path() -> str:
+    return os.path.join(
+        os.path.dirname(os.path.expanduser(CLIENT_STATE_FILE)),
+        "venice-bridge-pool-state.json",
+    )
+
+
+def _read_pool_state() -> Dict[str, Any]:
+    try:
+        with open(_pool_state_path(), "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _write_pool_state_file(state: Dict[str, Any]) -> None:
+    path = _pool_state_path()
+    tmp = None
+    try:
+        d = os.path.dirname(path)
+        os.makedirs(d, mode=0o700, exist_ok=True)
+        tmp = os.path.join(d, f".venice-bridge-pool-state.{uuid.uuid4().hex}.tmp")
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(state, f)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+        tmp = None
+    except OSError as exc:
+        sys.stderr.write(f"[venice-bridge] could not save pool Clerk state ({type(exc).__name__})\n")
+    finally:
+        if tmp:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+
+
+def _write_pool_state_entry(label: str, orig_hash: str, value: str) -> None:
+    with _POOL_STATE_LOCK:
+        state = _read_pool_state()
+        state[label] = {"orig_hash": orig_hash, "client": value, "saved_at": time.time()}
+        _write_pool_state_file(state)
+
+
+def _drop_pool_state_entry(label: str) -> None:
+    with _POOL_STATE_LOCK:
+        state = _read_pool_state()
+        if label not in state:
+            return
+        state.pop(label, None)
+        if state:
+            _write_pool_state_file(state)
+        else:
+            try:
+                os.unlink(_pool_state_path())
+            except OSError:
+                pass
+
+
 def _is_cookie_deletion(set_cookie: str, value: str) -> bool:
     if not value:
         return True
@@ -340,6 +427,9 @@ class VeniceClient:
         self._lock = threading.Lock()  # Clerk state + JWT; held across the Clerk HTTP calls
         self._attest_lock = threading.Lock()  # attestation only; never taken together with _lock
         self._cookie_override: Optional[str] = cookie_override
+        self._cookie_orig_hash: Optional[str] = (
+            hashlib.sha256(cookie_override.encode("utf-8")).hexdigest() if cookie_override else None
+        )
         self.label: str = label
         self._clerk_client: Optional[str] = None
         self._sb_client: Optional[str] = None  # the session source's own value for the current sync
@@ -357,8 +447,18 @@ class VeniceClient:
 
     def _load_clerk_client(self) -> str:
         if self._cookie_override:
+            self._sb_client = self._cookie_override
             if not self._clerk_client:
-                self._clerk_client = self._cookie_override
+                saved = _read_pool_state().get(self.label) if self._cookie_orig_hash else None
+                if (
+                    isinstance(saved, dict)
+                    and saved.get("orig_hash") == self._cookie_orig_hash
+                    and isinstance(saved.get("client"), str)
+                    and saved["client"]
+                ):
+                    self._clerk_client = saved["client"]
+                else:
+                    self._clerk_client = self._cookie_override
             return self._clerk_client
         session = get_session("venice.ai")
         if not session:
@@ -413,14 +513,19 @@ class VeniceClient:
                 continue
             if m.group(1) != self._clerk_client:
                 self._clerk_client = m.group(1)
-                if self._session_ts_raw and not self._cookie_override:
+                if self._cookie_override and self._cookie_orig_hash:
+                    _write_pool_state_entry(self.label, self._cookie_orig_hash, self._clerk_client)
+                elif self._session_ts_raw and not self._cookie_override:
                     _write_saved_client(self._session_ts_raw, self._clerk_client)
 
     def _fall_back_to_session_bridge(self) -> bool:
         """The rotated value is in use and was refused: forget it and use the session source's value."""
         if not self._sb_client or self._clerk_client == self._sb_client:
             return False
-        _drop_saved_client_file()
+        if self._cookie_override:
+            _drop_pool_state_entry(self.label)
+        else:
+            _drop_saved_client_file()
         self._clerk_client = self._sb_client
         self._session_id = None
         return True
@@ -1281,21 +1386,57 @@ class _AccountPool:
                 raise VeniceAuthError(
                     "Cookie pool file must have 0600 permissions (chmod 600 before enabling VENICE_BRIDGE_COOKIE_POOL)."
                 )
-            cookies: List[str] = []
+            entries: List[Tuple[str, str]] = []
+            idx = 0
             with open(path, encoding="utf-8") as f:
                 for raw in f:
                     line = raw.strip()
                     if not line or line.startswith("#"):
                         continue
+                    idx += 1
+                    label = f"acct#{idx}"
+                    val = line
                     if line.startswith("__client="):
-                        line = line[len("__client="):].split(";", 1)[0].strip()
-                    if line:
-                        cookies.append(line)
-            self._clients = [VeniceClient(cookie_override=c, label=f"acct#{i}") for i, c in enumerate(cookies, 1)]
+                        val = line[len("__client="):].split(";", 1)[0].strip()
+                    elif "=" in line:
+                        left, right = line.split("=", 1)
+                        cand_label = left.strip()
+                        if re.fullmatch(r"[A-Za-z][A-Za-z0-9_-]{0,23}", cand_label):
+                            label = cand_label.lower()
+                            val = right.strip()
+                            if val.startswith("__client="):
+                                val = val[len("__client="):].split(";", 1)[0].strip()
+                    if val:
+                        entries.append((label, val))
+            self._clients = [VeniceClient(cookie_override=c, label=lbl) for lbl, c in entries]
 
     def is_enabled(self) -> bool:
         with self._lock:
             return bool(self._clients)
+
+    def clients(self) -> List[VeniceClient]:
+        with self._lock:
+            return list(self._clients) if self._clients else [VENICE]
+
+    def get_client(self, label: str) -> Optional[VeniceClient]:
+        target = label.strip().lower()
+        if not target:
+            return None
+        with self._lock:
+            for c in self._clients:
+                if c.label.lower() == target:
+                    return c
+        return None
+
+    def resolve_model(self, model: str) -> Tuple[Optional[VeniceClient], str]:
+        if model.startswith("venice-bridge/"):
+            model = model.split("/", 1)[1]
+        if "/" in model:
+            prefix, rest = model.split("/", 1)
+            cli = self.get_client(prefix)
+            if cli is not None and rest:
+                return cli, rest
+        return None, model
 
     def active_client(self) -> VeniceClient:
         with self._lock:
@@ -1352,6 +1493,7 @@ class _AccountPool:
                 "total": len(self._clients),
                 "available": avail,
                 "active": self._clients[self._active_idx].label,
+                "accounts": [{"label": c.label, "available": now >= c.quota_until} for c in self._clients],
             }
 
 
@@ -1796,7 +1938,29 @@ def openai_to_venice_chat(body: Dict[str, Any]) -> Tuple[Dict[str, Any], bool]:
     model = str(body.get("model") or "qwen3-coder-480b-a35b-instruct-turbo")
     if model.startswith("venice-bridge/"):
         model = model.split("/", 1)[1]
-    model, web_enabled, x_search, think = _parse_web_tags(model)
+    _, model = POOL.resolve_model(model)
+    model, web_enabled, x_search, think, thick_enabled = _parse_web_tags(model)
+    if not thick_enabled and os.environ.get("VENICE_BRIDGE_THICK_TURN", "").strip().lower() == "auto" and has_tools:
+        thick_enabled = True
+
+    if thick_enabled:
+        directive = THICK_TURN_TOOLS_DIRECTIVE if has_tools else THICK_TURN_PLAIN_DIRECTIVE
+        if THICK_TURN_MARKER not in instructions and SINGLE_TURN_MARKER not in instructions:
+            if len(instructions) + len(directive) + 2 < 140_000:
+                instructions = instructions + "\n\n" + directive
+            else:
+                prompt.append(_message("user", directive))
+        nudge_turns = int(os.environ.get("VENICE_THICK_NUDGE_TURNS", "0") or "0")
+        if nudge_turns > 0:
+            assistant_turns = sum(1 for m in (body.get("messages") or []) if m.get("role") == "assistant")
+            if assistant_turns >= nudge_turns:
+                note = f"[EFFICIENCY NOTE: {assistant_turns} assistant turns used — batch remaining tool calls and consolidate your final response.]"
+                for m in reversed(prompt):
+                    if m.get("role") == "user" and m.get("content"):
+                        m["content"][0]["text"] += "\n\n" + note
+                        break
+                else:
+                    prompt.append(_message("user", note))
 
     if has_tools:
         rem = TOOL_REMINDER
@@ -2587,11 +2751,13 @@ def _read_head(stream) -> Tuple[int, Dict[str, str]]:
             return status, headers
 
 
-def _quota_error() -> Tuple[int, str]:
+def _quota_error(client: Optional[VeniceClient] = None) -> Tuple[int, str]:
     # ponytail: answered as 403, not 429. OpenCode retries 429 silently and for hours
     # (7 upstream calls in 45 s, nothing shown); a 403 ends the turn and shows this message.
-    mins = max(1, round((POOL.earliest_reset() - time.time()) / 60))
-    return 403, f"Venice web chat quota is used up for this account. Resets in about {mins} min."
+    reset_at = client.quota_until if client is not None else POOL.earliest_reset()
+    mins = max(1, round((reset_at - time.time()) / 60))
+    who = client.label if client is not None else "this account"
+    return 403, f"Venice web chat quota is used up for {who}. Resets in about {mins} min."
 
 
 def _upstream_error(status: int, detail: str) -> Tuple[int, str, Tuple[str, Any]]:
@@ -2737,24 +2903,26 @@ def _cleanup(handle) -> None:
     shutil.rmtree(tmpdir, ignore_errors=True)
 
 
-def _open_upstream(payload: Dict[str, Any], max_time: Optional[float] = None, _failovers: int = 0):
+def _open_upstream(payload: Dict[str, Any], max_time: Optional[float] = None, _failovers: int = 0,
+                   client: Optional[VeniceClient] = None):
     """Start one upstream call and read its HTTP head: (handle, None), or (None, (client status, error body)).
     One retry with a fresh JWT and attestation when Venice says the token is stale.
     When the opt-in cookie pool is enabled and the active account hits quota (429 with remaining==0),
-    switches deterministically to the next available account."""
-    client = POOL.active_client()
+    switches deterministically to the next available account (unless pinned to a specific account)."""
+    pinned = client is not None
+    cli = client or POOL.active_client()
     for attempt in (0, 1):
         t0 = time.time()
         try:
-            handle = client.open_chat_stream(payload, force_refresh=attempt > 0, max_time=max_time)
+            handle = cli.open_chat_stream(payload, force_refresh=attempt > 0, max_time=max_time)
         except Exception as exc:
             return None, (502, {"error": {"message": str(exc), "type": "bridge_error"}})
         proc = handle[0]
         t1 = time.time()
         status, head = _read_head(proc.stdout)
         # where the wait before the first byte goes: our token minting vs Venice reading the prompt
-        sys.stderr.write("[venice-bridge] timing open: auth=%.1fs head=%.1fs status=%s model=%s route=%s\n" % (
-            t1 - t0, time.time() - t1, status, payload.get("modelId"),
+        sys.stderr.write("[venice-bridge] timing open: acct=%s auth=%.1fs head=%.1fs status=%s model=%s route=%s\n" % (
+            cli.label, t1 - t0, time.time() - t1, status, payload.get("modelId"),
             "chat" if _uses_chat_route(payload.get("modelId")) else "agent"))
         if status == 401 and attempt == 0:
             sys.stderr.write("[venice-bridge] upstream 401, refreshing the session and retrying once\n")
@@ -2772,16 +2940,17 @@ def _open_upstream(payload: Dict[str, Any], max_time: Optional[float] = None, _f
     if ROUTE == "auto" and status == 400 and "modelNotFound" in detail and model not in AGENT_ONLY_MODELS:
         AGENT_ONLY_MODELS.add(model)  # the chat route does not have this model: the agent route does
         sys.stderr.write(f"[venice-bridge] {model} is not on the chat route; using the agent route for it\n")
-        return _open_upstream(payload, max_time, _failovers)
+        return _open_upstream(payload, max_time, _failovers, client=client)
     if status == 429 and POOL.is_enabled():
-        quota = client.chat_quota() or {}
+        quota = cli.chat_quota() or {}
         if quota.get("remaining") == 0:
-            client.quota_until = quota.get("reset_at") or (time.time() + 60)
-            nxt = POOL.failover(client)
-            if nxt is not None and _failovers < len(POOL._clients):
-                return _open_upstream(payload, max_time, _failovers + 1)
-            code, message = _quota_error()
-            sys.stderr.write(f"[venice-bridge] upstream 429: {message}\n")
+            cli.quota_until = quota.get("reset_at") or (time.time() + 60)
+            if not pinned:
+                nxt = POOL.failover(cli)
+                if nxt is not None and _failovers < len(POOL._clients):
+                    return _open_upstream(payload, max_time, _failovers + 1)
+            code, message = _quota_error(cli if pinned else None)
+            sys.stderr.write(f"[venice-bridge] upstream 429 ({cli.label}): {message}\n")
             return None, (code, {"error": {"message": message, "type": "venice_quota_exhausted", "code": 429}})
         msg = f"Venice is rate limiting right now (not the quota): {detail or 'no detail'}"
         sys.stderr.write(f"[venice-bridge] upstream 429: {msg}\n")
@@ -3069,11 +3238,11 @@ def _parse_verdict(text: str) -> Optional[str]:
     return verdict if verdict in VERDICTS else None
 
 
-def _ask_judge(body: Dict[str, Any], reply: str) -> Optional[str]:
+def _ask_judge(body: Dict[str, Any], reply: str, client: Optional[VeniceClient] = None) -> Optional[str]:
     """The verdict, or None on any failure: the judge can add a retry, never block an answer."""
     started, verdict, why = time.time(), None, ""
     try:
-        handle, failure = _open_upstream(_judge_payload(body, reply), max_time=JUDGE_TIMEOUT)
+        handle, failure = _open_upstream(_judge_payload(body, reply), max_time=JUDGE_TIMEOUT, client=client)
         if failure:
             why = "client status %d" % failure[0]
         else:
@@ -3089,7 +3258,7 @@ def _ask_judge(body: Dict[str, Any], reply: str) -> Optional[str]:
 
 
 def _complete_with_tools(body: Dict[str, Any], payload: Dict[str, Any], handle,
-                         gate: Optional[_LiveGate] = None) -> Dict[str, Any]:
+                         gate: Optional[_LiveGate] = None, client: Optional[VeniceClient] = None) -> Dict[str, Any]:
     """Attempt 1 is already open. Returns the best reply ({calls, content, reasoning, trigger, problem}).
 
     Retries (each a full upstream request): server loop, unreadable call, empty reply and a broken
@@ -3108,8 +3277,11 @@ def _complete_with_tools(body: Dict[str, Any], payload: Dict[str, Any], handle,
         return best  # already on the user's screen: nothing to retry or judge
     last = payload
     format_left, judge_left, transport_left = MAX_FORMAT_RETRIES, MAX_JUDGE_RETRIES, 1
+    def _exhausted() -> bool:
+        return (time.time() < client.quota_until) if client is not None else POOL.all_exhausted()
+
     while True:
-        if POOL.all_exhausted():
+        if _exhausted():
             break  # quota known to be used up: no upstream call, not even the judge
         trigger, replace, from_judge = best["trigger"], False, False
         if not trigger and not best["calls"] and tc_mode in ("required", "named") and format_left >= 1:
@@ -3137,8 +3309,8 @@ def _complete_with_tools(body: Dict[str, Any], payload: Dict[str, Any], handle,
                 _ends_after_tool(body) or _code_instead_of_call(best["content"], declared)):
             break
         else:
-            verdict = _ask_judge(body, best["content"])
-            if verdict not in JUDGE_REMINDERS or POOL.all_exhausted():
+            verdict = _ask_judge(body, best["content"], client=client)
+            if verdict not in JUDGE_REMINDERS or _exhausted():
                 break
             judge_left -= 1
             STATS.record_event("judge_retries")
@@ -3147,7 +3319,7 @@ def _complete_with_tools(body: Dict[str, Any], payload: Dict[str, Any], handle,
                 _message("user", "(act reminder) " + JUDGE_REMINDERS[verdict])])
             why = "judge " + verdict
         n += 1
-        handle, failure = _open_upstream(nxt)
+        handle, failure = _open_upstream(nxt, client=client)
         if failure:
             sys.stderr.write(f"[venice-bridge] attempt {n} ({why}): client status {failure[0]}, keeping the best reply\n")
             break
@@ -3557,6 +3729,39 @@ class OpenAIBridgeHandler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:
         path = self.path.split("?", 1)[0]
         if path == "/health":
+            clients = POOL.clients()
+            if POOL.is_enabled() and len(clients) > 1:
+                accounts: Dict[str, Any] = {}
+                any_ok = False
+                first_quota = None
+                active_cli = POOL.active_client()
+                active_quota = None
+                for cli in clients:
+                    try:
+                        cli.get_jwt()
+                        q = cli.chat_quota()
+                        accounts[cli.label] = {"ok": True, "chat_quota": q}
+                        any_ok = True
+                        if first_quota is None:
+                            first_quota = q
+                        if cli is active_cli:
+                            active_quota = q
+                    except Exception as exc:
+                        accounts[cli.label] = {"ok": False, "error": str(exc)}
+                cache_info = {**_CACHE_STATS, "entries": len(_CACHE), "enabled": _CACHE_ENABLED}
+                if any_ok:
+                    self._send_json(200, {
+                        "ok": True,
+                        "venice_session": "active",
+                        "chat_quota": active_quota if active_quota is not None else first_quota,
+                        "pool": POOL.status(),
+                        "accounts": accounts,
+                        "cache": cache_info,
+                    })
+                else:
+                    first_err = next((v.get("error") for v in accounts.values() if v.get("error")), "All accounts unavailable")
+                    self._send_json(503, {"ok": False, "error": first_err, "pool": POOL.status(), "accounts": accounts})
+                return
             try:
                 active = POOL.active_client()
                 active.get_jwt()
@@ -3595,16 +3800,43 @@ class OpenAIBridgeHandler(BaseHTTPRequestHandler):
             if mtype not in ("text", "image", "inpaint", "edit", "all"):
                 mtype = "text"
             models = list_local_models() if mtype in ("text", "all") else []
-            try:
-                cli = POOL.active_client()
-                venice_models = cli.list_models() if mtype == "text" else cli.list_models(model_type=mtype)
-                models = venice_models + models
-            except Exception as exc:
-                if not models:
-                    self._send_json(502, {"error": {"message": str(exc), "type": "bridge_error"}})
+            clients = POOL.clients()
+            if POOL.is_enabled() and len(clients) > 1:
+                prefixed_models: List[Dict[str, Any]] = []
+                bare_models: List[Dict[str, Any]] = []
+                seen_bare: set = set()
+                last_exc: Optional[Exception] = None
+                for cli in clients:
+                    try:
+                        cli_models = cli.list_models() if mtype == "text" else cli.list_models(model_type=mtype)
+                        for m in cli_models:
+                            pm = dict(m)
+                            pm["id"] = f"{cli.label}/{m['id']}"
+                            pm["owned_by"] = f"venice-web:{cli.label}"
+                            pm["account"] = cli.label
+                            prefixed_models.append(pm)
+                            if m["id"] not in seen_bare:
+                                seen_bare.add(m["id"])
+                                bare_models.append(dict(m))
+                    except Exception as exc:
+                        last_exc = exc
+                        sys.stderr.write(f"[venice-bridge] Venice models ({cli.label}) not listed: {type(exc).__name__}\n")
+                if prefixed_models:
+                    models = prefixed_models + bare_models + models
+                elif not models and last_exc is not None:
+                    self._send_json(502, {"error": {"message": str(last_exc), "type": "bridge_error"}})
                     return
-                # the local models stay usable while Venice is logged out or unreachable
-                sys.stderr.write(f"[venice-bridge] Venice models not listed: {type(exc).__name__}\n")
+            else:
+                try:
+                    cli = POOL.active_client()
+                    venice_models = cli.list_models() if mtype == "text" else cli.list_models(model_type=mtype)
+                    models = venice_models + models
+                except Exception as exc:
+                    if not models:
+                        self._send_json(502, {"error": {"message": str(exc), "type": "bridge_error"}})
+                        return
+                    # the local models stay usable while Venice is logged out or unreachable
+                    sys.stderr.write(f"[venice-bridge] Venice models not listed: {type(exc).__name__}\n")
             if mtype in ("text", "all"):
                 models = [{"id": "venice-auto", "object": "model", "created": int(time.time()),
                            "owned_by": "venice-bridge"}] + models  # virtual: Venice, local fallback over quota
@@ -3671,10 +3903,14 @@ class OpenAIBridgeHandler(BaseHTTPRequestHandler):
                 self._send_json(400, {"error": {"message": f"Unsupported audio format: {mime} ({fname}). Supported: mp3, wav, m4a, webm, ogg, flac.", "type": "invalid_request_error"}})
                 return
         resp_fmt = (fields.get("response_format") or "json").lower()
+        raw_asr_model = fields.get("model") or None
+        pinned_cli, clean_asr_model = (
+            POOL.resolve_model(raw_asr_model) if isinstance(raw_asr_model, str) else (None, raw_asr_model)
+        )
         try:
-            res = POOL.active_client().transcribe_audio(
+            res = (pinned_cli or POOL.active_client()).transcribe_audio(
                 audio_bytes, fname, mime,
-                model=fields.get("model") or None,
+                model=clean_asr_model,
                 timestamps=(resp_fmt == "verbose_json"),
             )
         except Exception as exc:
@@ -3698,9 +3934,10 @@ class OpenAIBridgeHandler(BaseHTTPRequestHandler):
             return
         self._send_json(200, {"text": text})
 
-    def _call_generate_image(self, prompt: str, size: Optional[str], extra: Dict[str, Any]) -> Tuple[str, str]:
-        client = POOL.active_client()
-        fn = client.generate_image
+    def _call_generate_image(self, prompt: str, size: Optional[str], extra: Dict[str, Any],
+                             client: Optional[VeniceClient] = None) -> Tuple[str, str]:
+        cli = client or POOL.active_client()
+        fn = cli.generate_image
         clean_extra = {k: v for k, v in extra.items() if v is not None}
         if not clean_extra:
             return fn(prompt, size=size)
@@ -3735,6 +3972,10 @@ class OpenAIBridgeHandler(BaseHTTPRequestHandler):
             self._send_json(400, {"error": {"message": "response_format must be 'b64_json' or 'url'.", "type": "invalid_request_error"}})
             return
 
+        raw_img_model = body.get("model")
+        pinned_cli, clean_img_model = (
+            POOL.resolve_model(raw_img_model) if isinstance(raw_img_model, str) else (None, raw_img_model)
+        )
         size = str(body.get("size") or "").strip() or None
         seed_base = body.get("seed")
         enhance = bool(body.get("enhance_prompt", False))
@@ -3742,9 +3983,9 @@ class OpenAIBridgeHandler(BaseHTTPRequestHandler):
         eff_prompt = prompt
         if enhance:
             try:
-                enh = POOL.active_client().enhance_image_prompt(
+                enh = (pinned_cli or POOL.active_client()).enhance_image_prompt(
                     prompt,
-                    model=body.get("model"),
+                    model=clean_img_model,
                     aspect_ratio=str(body.get("aspect_ratio") or "1:1"),
                     is_nsfw=not bool(body.get("safe_mode", False)),
                 )
@@ -3755,7 +3996,7 @@ class OpenAIBridgeHandler(BaseHTTPRequestHandler):
                 pass
 
         extra_base: Dict[str, Any] = {
-            "model": body.get("model"),
+            "model": clean_img_model,
             "width": body.get("width"),
             "height": body.get("height"),
             "negative_prompt": body.get("negative_prompt"),
@@ -3781,7 +4022,7 @@ class OpenAIBridgeHandler(BaseHTTPRequestHandler):
                 per_call = dict(extra_base)
                 if seed_base is not None:
                     per_call["seed"] = int(seed_base) + i if i > 0 else int(seed_base)
-                b64_data, fmt = self._call_generate_image(eff_prompt, size, per_call)
+                b64_data, fmt = self._call_generate_image(eff_prompt, size, per_call, client=pinned_cli)
                 images_b64.append(b64_data)
                 last_fmt = fmt
         except ValueError as exc:
@@ -3889,13 +4130,17 @@ class OpenAIBridgeHandler(BaseHTTPRequestHandler):
             self._send_json(400, {"error": {"message": "return_binary=true requires variants=1.", "type": "invalid_request_error"}})
             return
 
+        raw_edit_model = body.get("model")
+        pinned_cli, clean_edit_model = (
+            POOL.resolve_model(raw_edit_model) if isinstance(raw_edit_model, str) else (None, raw_edit_model)
+        )
         eff_prompt = prompt
         enhanced_prompt: Optional[str] = None
         if bool(body.get("enhance_prompt", False)):
             try:
                 b64_list = [base64.b64encode(raw).decode("ascii") for raw, _, _ in decoded_imgs]
-                enh = POOL.active_client().enhance_edit_prompt(
-                    prompt, b64_list, model=body.get("model"), has_mask=decoded_mask is not None,
+                enh = (pinned_cli or POOL.active_client()).enhance_edit_prompt(
+                    prompt, b64_list, model=clean_edit_model, has_mask=decoded_mask is not None,
                 )
                 if enh and enh != prompt:
                     enhanced_prompt = enh
@@ -3907,12 +4152,12 @@ class OpenAIBridgeHandler(BaseHTTPRequestHandler):
         images_b64: List[str] = []
         last_fmt = "png"
         try:
-            client = POOL.active_client()
+            client = pinned_cli or POOL.active_client()
             for _ in range(n):
                 b64_data, fmt = client.edit_image(
                     eff_prompt,
                     decoded_imgs,
-                    model=body.get("model"),
+                    model=clean_edit_model,
                     mask=decoded_mask,
                     aspect_ratio=body.get("aspect_ratio"),
                     thinking_level=body.get("thinking_level"),
@@ -4057,8 +4302,12 @@ class OpenAIBridgeHandler(BaseHTTPRequestHandler):
         if enc not in ("float", "base64"):
             self._send_json(400, {"error": {"message": "encoding_format must be 'float' or 'base64'.", "type": "invalid_request_error"}})
             return
+        raw_emb_model = body.get("model")
+        pinned_cli, _ = (
+            POOL.resolve_model(raw_emb_model) if isinstance(raw_emb_model, str) else (None, raw_emb_model)
+        )
         try:
-            data = POOL.active_client().embed(inp, encoding_format=enc)
+            data = (pinned_cli or POOL.active_client()).embed(inp, encoding_format=enc)
         except Exception as exc:
             self._send_json(502, {"error": {"message": str(exc), "type": "venice_upstream_error"}})
             return
@@ -4136,7 +4385,14 @@ class OpenAIBridgeHandler(BaseHTTPRequestHandler):
             STATS.record_request(f"{backend['name']}/{local_model}", ok=True, total_s=time.time() - t_local, local=True)
             return
 
-        if POOL.all_exhausted():  # known to be over quota: do not spend an upstream call
+        pinned_client, _ = POOL.resolve_model(str(body.get("model") or "")) if isinstance(body, dict) else (None, "")
+        if pinned_client is not None:
+            if time.time() < pinned_client.quota_until:
+                code, message = _quota_error(pinned_client)
+                STATS.record_request(str(body.get("model") or ""), ok=False)
+                self._send_json(code, {"error": {"message": message, "type": "venice_quota_exhausted", "code": 429}})
+                return
+        elif POOL.all_exhausted():  # known to be over quota: do not spend an upstream call
             code, message = _quota_error()
             STATS.record_request(str(body.get("model") or ""), ok=False)
             self._send_json(code, {"error": {"message": message, "type": "venice_quota_exhausted", "code": 429}})
@@ -4170,7 +4426,11 @@ class OpenAIBridgeHandler(BaseHTTPRequestHandler):
             )
         )
 
-        handle, failure = _open_upstream(venice_payload)
+        handle, failure = (
+            _open_upstream(venice_payload, client=pinned_client)
+            if pinned_client is not None
+            else _open_upstream(venice_payload)
+        )
         if failure:
             STATS.record_request(model, ok=False, total_s=time.time() - req_started)
             self._send_json(*failure)
@@ -4220,7 +4480,11 @@ class OpenAIBridgeHandler(BaseHTTPRequestHandler):
             # itself, while an error inside a started stream ends the turn (both measured).
             gate = _LiveGate(lambda: (start_stream(), emit({"role": "assistant"})),
                              lambda t: emit({"content": t})) if stream else None
-            best = _complete_with_tools(body, venice_payload, handle, gate)
+            best = (
+                _complete_with_tools(body, venice_payload, handle, gate, client=pinned_client)
+                if pinned_client is not None
+                else _complete_with_tools(body, venice_payload, handle, gate)
+            )
             calls, content = best["calls"], best["content"]
             if best["streamed"]:
                 try:
@@ -4424,8 +4688,19 @@ def main() -> None:
     # address (0.0.0.0 for a Docker container reaching host.docker.internal) opens it to the network
     parser.add_argument("--host", default=os.environ.get("VENICE_BRIDGE_HOST") or DEFAULT_HOST)
     parser.add_argument("--port", type=int, default=DEFAULT_PORT)
+    parser.add_argument("--extra-ports", default=os.environ.get("VENICE_BRIDGE_EXTRA_PORTS", ""))
     args = parser.parse_args()
     ThreadingHTTPServer.request_queue_size = 512
+    for raw_p in str(args.extra_ports or "").split(","):
+        raw_p = raw_p.strip()
+        if not raw_p:
+            continue
+        extra_p = int(raw_p)
+        if extra_p == args.port:
+            continue
+        extra_srv = ThreadingHTTPServer((args.host, extra_p), OpenAIBridgeHandler)
+        threading.Thread(target=extra_srv.serve_forever, daemon=True).start()
+        print(f"[+] Venice AI Bridge also listening on http://{args.host}:{extra_p}/v1", flush=True)
     srv = ThreadingHTTPServer((args.host, args.port), OpenAIBridgeHandler)
     print(f"[+] Venice AI Bridge listening on http://{args.host}:{args.port}/v1", flush=True)
     srv.serve_forever()

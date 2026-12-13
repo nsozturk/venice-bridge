@@ -2,7 +2,7 @@
 
 > venice-bridge is a free, open-source local bridge for macOS that lets OpenCode, Claude Code, Codex CLI and other OpenAI- or Anthropic-compatible coding agents use a venice.ai web subscription, with working tool calls.
 
-Unofficial: not affiliated with, endorsed by, or supported by Venice.ai. It uses undocumented web endpoints and your own logged-in session, which may be against Venice's terms of service. Use your own account only. Version 0.4.0, MIT.
+Unofficial: not affiliated with, endorsed by, or supported by Venice.ai. It uses undocumented web endpoints and your own logged-in session, which may be against Venice's terms of service. Use your own account only. Version 0.5.0, MIT.
 
 ## What it does
 
@@ -16,6 +16,7 @@ Unofficial: not affiliated with, endorsed by, or supported by Venice.ai. It uses
 - Opt-in reasoning on the chat route, only for requests that declare no tools: model suffix `:think` (aliases `:reason`, `:reasoning`; combinable, e.g. `:web:think`), `VENICE_REASONING=1`, or `reasoning_effort` `medium` / `high`. The chain of thought comes back as `reasoning_content` (message field; `delta.reasoning_content` when streaming). With tools, `:think`, `VENICE_REASONING` and `reasoning_effort` are all ignored, so reasoning has no effect in OpenCode / Claude Code / Codex agent loops and never causes the reasoning-content HTTP 400 there.
 - Model list: `GET /v1/models` hides credit models and end-to-end-encrypted `e2ee-*` models; `VENICE_EXCLUDE_MODELS` hides more by glob. Hidden models can still be requested by id.
 - `venice-auto` virtual model (listed first): the first Venice id in `VENICE_AUTO_MODELS` (default `deepseek-v4-1-flash-uncensored,ollama/qwen3:8b`), switching to the first local `<backend>/<model>` while the bridge knows the daily quota is used up. The request that hits the limit still fails once (`403` `venice_quota_exhausted`); the local backend must be running; `POST /reload` clears the over-quota state.
+- Opt-in Thick-Turn quota efficiency mode: model suffix `:thick` (`:batch`, `:eco`; combinable with `:web`, `:think`), `VENICE_BRIDGE_THICK_TURN=1|auto`, and `VENICE_THICK_NUDGE_TURNS`. Encourages parallel tool calls / single-turn completeness with double-injection and `140K`-char `systemPrompt` overflow guards.
 - Response cache: a byte-identical repeat request is answered from memory without a Venice call (`VENICE_BRIDGE_CACHE=0` disables).
 - `temperature` and `top_p` are forwarded when the client sets them; `max_tokens` is ignored by the Venice route.
 
